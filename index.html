@@ -260,7 +260,7 @@
   @media (max-width: 600px) {
     #btnGroup { top: 12px; right: 12px; gap: 6px; }
     #btnGroup button { padding: 7px 10px; font-size: 10px; letter-spacing: 0.06em; }
-    #connBadge { top: 12px; left: 12px; font-size: 10px; padding: 6px 10px; }
+    #connBadge { top: 52px; left: 12px; font-size: 10px; padding: 6px 10px; }
     #status { bottom: 148px; font-size: 10px; letter-spacing: 0.12em; }
     #breathRing { bottom: 100px; width: 40px; height: 40px; }
     /* stack the brand + room form at the bottom (brand on top, form below it) so they
@@ -293,6 +293,7 @@
 <div id="breathRing"></div>
 <div id="countdown"></div>
 <div id="btnGroup">
+  <button id="fogBtn">☁ Fog</button>
   <button id="leaveBtn">✎ Leave mark</button>
   <button id="undoBtn">↩ Undo</button>
   <button id="clearBtn">✕ Clear</button>
@@ -436,8 +437,10 @@ function videoCoverRect() {
   return { sx: (vw - sw) / 2, sy: (vh - sh) / 2, sw, sh };
 }
 
-function render() {
+function render(now) {
   requestAnimationFrame(render);
+  if (fullFog) updateFullFog(now);
+  const opacity = clearOpacity(now);
   if (video.readyState < 2) return;
   const r = videoCoverRect();
   camCtx.save(); camCtx.translate(W, 0); camCtx.scale(-1, 1);
@@ -469,7 +472,9 @@ function render() {
   offCtx.fillStyle = 'rgba(205,218,228,0.35)';
   offCtx.fillRect(0, 0, W, H);
   blurCtx.clearRect(0, 0, W, H);
+  blurCtx.globalAlpha = opacity;
   blurCtx.drawImage(offscreen, 0, 0);
+  blurCtx.globalAlpha = 1;
   blurCtx.globalCompositeOperation = 'destination-in';
   blurCtx.drawImage(maskCanvas, 0, 0);
   blurCtx.globalCompositeOperation = 'source-over';
@@ -526,13 +531,22 @@ renderFx();
 
 // ── Fog ───────────────────────────────────────────────────────────────
 const FOG_COOLDOWN_MS = 1000; // keep a wiped/breathed-on area stable for ~1s before new fog can land on it
-const FOG_LIFETIME_MS = 60000; // fog fades itself out ~1 min after the last breath
 let nextFogAllowedAt = 0;
-let fogFadeTimer = null;
+const CLEAR_MS = 1200;
+let clearingSince = null;
 
-function scheduleFogFade() {
-  clearTimeout(fogFadeTimer);
-  fogFadeTimer = setTimeout(() => { resetFog(); setStatus('Blow on the screen'); }, FOG_LIFETIME_MS);
+function finishClear() {
+  if (clearingSince === null) return;
+  clearingSince = null;
+  maskCtx.clearRect(0, 0, W, H);
+  blurCtx.clearRect(0, 0, W, H);
+}
+
+function clearOpacity(now) {
+  if (clearingSince === null) return 1;
+  const t = Math.max(0, (now - clearingSince) / CLEAR_MS);
+  if (t >= 1) { finishClear(); return 0; }
+  return 1 - t * t * (3 - 2 * t);
 }
 
 // Fog blobs are generated in normalized (0..1) coords so a breath looks the
@@ -550,9 +564,9 @@ function generateFogBlobs(intensity) {
   return blobs;
 }
 
-function paintFogBlobs(blobs) {
+function paintFogBlobs(blobs, width = W, height = H) {
   for (const b of blobs) {
-    const cx = b.nx*W, cy = b.ny*H, r = b.nr*W, a = b.a;
+    const cx = b.nx*width, cy = b.ny*height, r = b.nr*width, a = b.a;
     const g = maskCtx.createRadialGradient(cx,cy,0,cx,cy,r);
     g.addColorStop(0, `rgba(255,255,255,${a})`);
     g.addColorStop(0.5, `rgba(255,255,255,${a*0.65})`);
@@ -565,17 +579,56 @@ function paintFogBlobs(blobs) {
   }
 }
 
+const FULL_FOG_MS = 2500;
+let fullFog = null;
+
+function startFullFog() {
+  if (fullFog) return;
+  finishClear();
+  resetDraw();
+  isDrawingStroke = false;
+  fogReady = false;
+  // Keep existing condensation under the bloom without accumulating alpha per frame.
+  const base = document.createElement('canvas');
+  base.width = W; base.height = H;
+  base.getContext('2d').drawImage(maskCanvas, 0, 0);
+  fullFog = { base, start: performance.now() };
+  setStatus('Fogging…');
+}
+
+function updateFullFog(now) {
+  const t = Math.max(0, Math.min(1, (now - fullFog.start) / FULL_FOG_MS));
+  maskCtx.clearRect(0, 0, W, H);
+  maskCtx.drawImage(fullFog.base, 0, 0, W, H);
+  // Stagger overlapping plumes in unit coordinates to reach every corner in portrait too.
+  maskCtx.save();
+  maskCtx.scale(W, H);
+  const blobs = [[0.49, 0.56, 0], [0.31, 0.4, 0.12], [0.71, 0.47, 0.21]].map(([nx, ny, delay]) => {
+    const u = Math.max(0, (t - delay) / (1 - delay));
+    const a = u * u * (3 - 2 * u);
+    return { nx, ny, nr: 0.12 + 1.42 * a, a };
+  });
+  paintFogBlobs(blobs, 1, 1);
+  maskCtx.restore();
+  if (t === 1) {
+    fullFog = null;
+    fogReady = true;
+    if (!countingDown) setStatus('Pinch to draw');
+  }
+}
+
 // Land a set of fog blobs on the shared glass (local breath OR partner's breath).
 function landFog(blobs) {
+  if (fullFog) return;
+  finishClear();
   fogReady = true;
-  scheduleFogFade();
   paintFogBlobs(blobs);
   if (!countingDown) setStatus('Pinch to draw');
 }
 
 function addFog(intensity) {
   const now = Date.now();
-  if (now < nextFogAllowedAt) return;
+  if (fullFog || now < nextFogAllowedAt) return;
   nextFogAllowedAt = now + FOG_COOLDOWN_MS;
   const blobs = generateFogBlobs(intensity);
   landFog(blobs);
@@ -624,6 +677,8 @@ function eraseAt(rawX, rawY) {
 // Partner's wipe replays into the same mask, on its own trail.
 let remoteTrail = [];
 function onRemoteWipe(nx, ny) {
+  // A peer may finish a few frames earlier. Preserve their first stroke.
+  if (fullFog) updateFullFog(fullFog.start + FULL_FOG_MS);
   remoteTrail.push({ x: nx*W, y: ny*H }); if (remoteTrail.length > 6) remoteTrail.shift();
   strokeTrailOn(maskCtx, remoteTrail);
   partnerCursor = { x: nx*W, y: ny*H, ts: Date.now() };
@@ -666,16 +721,23 @@ function saveSnapshot() {
   if (undoStack.length > 20) undoStack.shift();
 }
 function undo() {
-  if (!undoStack.length) return;
+  if (fullFog || !undoStack.length) return;
   maskCtx.putImageData(undoStack.pop(), 0, 0);
 }
 
-// ── Fog reset (used by the clear button, and by the auto-fade timeout) ─
+// Local and remote clears share the same fade. New fog can interrupt it.
 function resetFog() {
-  clearTimeout(fogFadeTimer);
-  maskCtx.clearRect(0, 0, W, H);
+  if (clearingSince !== null) return;
+  if (fogReady || fullFog) clearingSince = performance.now();
+  fullFog = null;
   fogReady = false;
+  isDrawingStroke = false;
+  undoStack = [];
   resetDraw();
+  onRemoteWipeEnd();
+  liveBuffer = [];
+  lastStrokeClip = null;
+  if (!countingDown) setStatus('Blow on the screen');
 }
 
 // ── Capture ───────────────────────────────────────────────────────────
@@ -825,7 +887,7 @@ hands.onResults(results => {
       if (elapsed >= HOLD_MS) { holdStart = null; frameCtx.clearRect(0,0,W,H); startCountdown(); }
     } else {
       if (holdStart) { holdStart = null; frameCtx.clearRect(0,0,W,H); }
-      if (!fogReady) setStatus('Blow on the screen');
+      if (!fogReady) setStatus(fullFog ? 'Fogging…' : 'Blow on the screen');
       else if (all.length >= 1) setStatus('Pinch to draw');
     }
   }
@@ -873,7 +935,7 @@ async function startCamera() {
       },
       width: 1280, height: 720
     });
-    mpCam.start(); resize(); render();
+    mpCam.start();
     setStatus('Blow on the screen');
   } catch(e) { setStatus('Camera access needed'); }
 }
@@ -891,11 +953,14 @@ document.getElementById('noteSave').addEventListener('click', () => {
 document.getElementById('notePrev').addEventListener('click', () => openCardAt(archiveIdx + 1)); // older
 document.getElementById('noteNext').addEventListener('click', () => openCardAt(archiveIdx - 1)); // newer
 document.getElementById('notesChip').addEventListener('click', () => openCardAt(0));
+document.getElementById('fogBtn').addEventListener('click', () => {
+  if (fullFog) return;
+  startFullFog();
+  netSend({ t: 'fullFog' });
+});
 document.getElementById('undoBtn').addEventListener('click', undo);
 document.getElementById('clearBtn').addEventListener('click', () => {
   resetFog();
-  undoStack = [];
-  setStatus('Blow on the screen');
   netSend({ t: 'clear' });
 });
 
@@ -967,6 +1032,7 @@ function joinBreathRoom(code) {
 
 function handleData(msg) {
   switch (msg && msg.t) {
+    case 'fullFog': startFullFog(); break;
     case 'fog':
       landFog(msg.b);
       breathRing.classList.add('active');
@@ -981,7 +1047,7 @@ function handleData(msg) {
       break;
     case 'wipe':    onRemoteWipe(msg.x, msg.y); break;
     case 'wipeEnd': onRemoteWipeEnd(); break;
-    case 'clear':   resetFog(); setStatus('Blow on the screen'); break;
+    case 'clear':   resetFog(); break;
   }
 }
 
@@ -1328,7 +1394,7 @@ if (inviteRoom) { roomInput.value = inviteRoom; joinBreathRoom(inviteRoom); }
     eraseAt(e.clientX, e.clientY); recordLiveFrame();
   });
   window.addEventListener('pointermove', e => {
-    if (!drawing) return;
+    if (!drawing || !fogReady) return;
     eraseAt(e.clientX, e.clientY); recordLiveFrame();
   });
   const stop = () => { if (drawing) { drawing = false; resetDraw(); } };
@@ -1402,6 +1468,7 @@ if (inviteRoom) { roomInput.value = inviteRoom; joinBreathRoom(inviteRoom); }
   window.__lobbyCanvasStop = () => cancelAnimationFrame(raf);
 })();
 
+resize(); render();
 startCamera();
 </script>
 </body>
